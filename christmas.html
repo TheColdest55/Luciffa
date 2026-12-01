@@ -1045,23 +1045,17 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     return new Response(decompressed).arrayBuffer();
   }
 
-  async function loadDetector() {
+  async function loadDetector(bundleBytes) {
     let handLandmarker, fileset, modelOptions;
     const hostedRuntime = document.documentElement.dataset.handRuntime;
-    const bundlePath = document.documentElement.dataset.handBundle;
 
     if (hostedRuntime) {
       const asset = name => new URL(name, new URL(hostedRuntime, document.baseURI)).href;
       handLandmarker = (await import(asset('vision_bundle.mjs'))).HandLandmarker;
       fileset = {wasmLoaderPath: asset('vision_wasm_internal.js'), wasmBinaryPath: asset('vision_wasm_internal.wasm')};
       modelOptions = {modelAssetPath: asset('hand_landmarker.task')};
-    } else if (bundlePath || document.getElementById('christmas-hand-vision')) {
-      let bundle;
-      if (bundlePath) {
-        const response = await fetch(bundlePath);
-        if (!response.ok) throw new Error(`Gesture model download failed (${response.status}).`);
-        bundle = await response.json();
-      }
+    } else if (bundleBytes || document.getElementById('christmas-hand-vision')) {
+      const bundle = bundleBytes ? JSON.parse(new TextDecoder().decode(await bundleBytes)) : null;
       const [vision, loader, wasm, model] = await Promise.all(
         ['vision', 'loader', 'wasm', 'model'].map(name => embeddedBytes(
           bundle ? bundle[name] : document.getElementById(`christmas-hand-${name}`).textContent.trim()
@@ -1117,10 +1111,12 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   }
 
   window.createChristmasGestures = function ({video, onStatus, onGesture}) {
+    const bundlePath = document.documentElement.dataset.handBundle;
     let attempt = 0;
     let running = false;
     let stream = null;
     let frameId = 0;
+    let bundleDownload = null;
     let detectorPromise = null;
     let status = 'off';
 
@@ -1139,6 +1135,49 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
       video.pause();
       video.srcObject = null;
       setStatus(next, detail);
+    }
+
+    function downloadBundle(priority = 'high') {
+      bundleDownload ??= fetch(bundlePath, {cache: 'force-cache', priority}).then(response => {
+        if (!response.ok) throw new Error(`Gesture model download failed (${response.status}).`);
+        return response.arrayBuffer();
+      }).catch(error => {
+        bundleDownload = null;
+        throw error;
+      });
+      return bundleDownload;
+    }
+
+    function prepareDetector() {
+      detectorPromise ??= loadDetector(bundlePath ? downloadBundle() : null).then(detector => {
+        bundleDownload = null;
+        return detector;
+      }, error => {
+        bundleDownload = null;
+        detectorPromise = null;
+        throw error;
+      });
+      return detectorPromise;
+    }
+
+    function warmBundle() {
+      if (bundleDownload || detectorPromise || document.hidden || !navigator.onLine) return;
+      const connection = navigator.connection;
+      const navigation = performance.getEntriesByType('navigation')[0];
+      const slowConnection = connection?.effectiveType && connection.effectiveType !== '4g';
+      const slowNavigation = !connection?.effectiveType && navigation?.transferSize > 0 &&
+        navigation.responseEnd - navigation.fetchStart > 1700;
+      if (connection?.saveData || slowConnection || slowNavigation || window.matchMedia('(prefers-reduced-data: reduce)').matches) return;
+      void downloadBundle('low').catch(() => {});
+    }
+
+    if (bundlePath && window.DecompressionStream && navigator.mediaDevices?.getUserMedia) {
+      window.addEventListener('load', () => {
+        window.setTimeout(() => {
+          if (window.requestIdleCallback) window.requestIdleCallback(warmBundle, {timeout: 800});
+          else warmBundle();
+        }, 1000);
+      }, {once: true});
     }
 
     function watch(detector, token) {
@@ -1200,7 +1239,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
         setStatus('error', '请在 Safari 或 Chrome 中打开 HTTPS 链接');
         return;
       }
-      if ((document.documentElement.dataset.handBundle || document.getElementById('christmas-hand-vision')) && !window.DecompressionStream) {
+      if ((bundlePath || document.getElementById('christmas-hand-vision')) && !window.DecompressionStream) {
         setStatus('error', '请使用较新版本的 Safari 或 Chrome');
         return;
       }
@@ -1209,11 +1248,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
       running = true;
       setStatus('requesting');
 
+      let initialization;
       try {
-        const media = await navigator.mediaDevices.getUserMedia({
+        const permission = navigator.mediaDevices.getUserMedia({
           audio: false,
           video: {width: {ideal: 640}, height: {ideal: 480}, facingMode: 'user', frameRate: {ideal: 30}}
         });
+        initialization = prepareDetector();
+        void initialization.catch(() => {});
+        const media = await permission;
         if (token !== attempt) {
           media.getTracks().forEach(track => track.stop());
           return;
@@ -1229,19 +1272,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
         }
         await video.play();
       } catch (error) {
-        if (token === attempt) release('error', cameraError(error));
+        if (token === attempt) release('error', stream ? '摄像头画面未启动，请重试' : cameraError(error));
         return;
       }
 
       if (token !== attempt) return;
       setStatus('loading');
-      detectorPromise ??= loadDetector().catch(error => {
-        detectorPromise = null;
-        throw error;
-      });
 
       try {
-        const detector = await detectorPromise;
+        const detector = await initialization;
         if (token !== attempt) return;
         setStatus('searching');
         watch(detector, token);
