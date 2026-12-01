@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-hand-bundle="./christmas-hand-v1.json">
+<html lang="zh-CN" data-hand-runtime="./christmas-hand-v2-">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -136,9 +136,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .panel-hint { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .status { display: flex; align-items: center; gap: 5px; border: 1px solid #422d25; border-radius: 5px; padding: 3px 6px; font-size: 10px; color: #c2a998; white-space: nowrap; }
 .status i { width: 5px; height: 5px; flex: none; border-radius: 100%; background: currentColor; }
-.status[data-status="requesting"], .status[data-status="loading"], .status[data-status="searching"] { color: #edba7c; }
+.status[data-status="requesting"], .status[data-status="starting"], .status[data-status="downloading"], .status[data-status="loading"], .status[data-status="searching"] { color: #edba7c; }
 .status[data-status="tracking"] { color: #a4d4a3; }
-.status[data-status="error"] { color: #f3ae95; }
+.status[data-status="error"], .status[data-status="reload"] { color: #f3ae95; }
 
 .camera-input { position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .camera-button {
@@ -1045,20 +1045,51 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     return new Response(decompressed).arrayBuffer();
   }
 
-  async function loadDetector(bundleBytes) {
-    let handLandmarker, fileset, modelOptions;
-    const hostedRuntime = document.documentElement.dataset.handRuntime;
+  function beforeDeadline(pending, ms, name) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = window.setTimeout(() => reject(Object.assign(new Error(name), {name})), ms);
+    });
+    return Promise.race([pending, timeout]).finally(() => window.clearTimeout(timer));
+  }
 
-    if (hostedRuntime) {
-      const asset = name => new URL(name, new URL(hostedRuntime, document.baseURI)).href;
-      handLandmarker = (await import(asset('vision_bundle.mjs'))).HandLandmarker;
-      fileset = {wasmLoaderPath: asset('vision_wasm_internal.js'), wasmBinaryPath: asset('vision_wasm_internal.wasm')};
-      modelOptions = {modelAssetPath: asset('hand_landmarker.task')};
-    } else if (bundleBytes || document.getElementById('christmas-hand-vision')) {
-      const bundle = bundleBytes ? JSON.parse(new TextDecoder().decode(await bundleBytes)) : null;
+  async function downloadHostedRuntime(prefix, priority) {
+    const asset = name => new URL(prefix + name, document.baseURI).href;
+    const controller = new AbortController();
+    async function bytes(url) {
+      const response = await fetch(url, {signal: controller.signal, cache: 'force-cache', priority});
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), {name: 'HandDownloadError'});
+      return response.arrayBuffer();
+    }
+
+    const pending = (async () => {
+      const {HandLandmarker, FilesetResolver} = await import(asset('vision_bundle.js'));
+      const wasm = await FilesetResolver.isSimdSupported() ? 'vision_wasm_internal' : 'vision_wasm_nosimd_internal';
+      const wasmLoaderPath = asset(`${wasm}.js`);
+      const wasmBinaryPath = asset(`${wasm}.wasm`);
+      const [model] = await Promise.all([bytes(asset('hand_landmarker.task')), bytes(wasmBinaryPath), bytes(wasmLoaderPath)]);
+      return {handLandmarker: HandLandmarker, fileset: {wasmLoaderPath, wasmBinaryPath}, modelOptions: {modelAssetBuffer: new Uint8Array(model)}};
+    })();
+
+    try {
+      return await beforeDeadline(pending, 50000, 'HandDownloadTimeout');
+    } catch (error) {
+      if (error.name === 'HandDownloadTimeout' || error.name === 'HandDownloadError') throw error;
+      throw Object.assign(new Error('Could not fetch hand-tracking files.', {cause: error}), {name: 'HandDownloadError'});
+    } finally {
+      controller.abort();
+    }
+  }
+
+  async function loadDetector(runtime, onInitialize) {
+    let handLandmarker, fileset, modelOptions;
+
+    if (runtime) {
+      ({handLandmarker, fileset, modelOptions} = await runtime);
+    } else if (document.getElementById('christmas-hand-vision')) {
       const [vision, loader, wasm, model] = await Promise.all(
         ['vision', 'loader', 'wasm', 'model'].map(name => embeddedBytes(
-          bundle ? bundle[name] : document.getElementById(`christmas-hand-${name}`).textContent.trim()
+          document.getElementById(`christmas-hand-${name}`).textContent.trim()
         ))
       );
       const visionUrl = URL.createObjectURL(new Blob([vision], {type: 'text/javascript'}));
@@ -1078,19 +1109,34 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
       modelOptions = {modelAssetPath: MODEL_SOURCE};
     }
 
+    onInitialize();
+    const mobile = window.matchMedia('(pointer: coarse)').matches || /iPad|iPhone|Android/.test(navigator.userAgent);
     const options = {
-      baseOptions: {...modelOptions, delegate: 'GPU'},
+      baseOptions: {...modelOptions, delegate: mobile ? 'CPU' : 'GPU'},
       runningMode: 'VIDEO',
       numHands: 1,
       minHandDetectionConfidence: 0.52,
       minHandPresenceConfidence: 0.53,
       minTrackingConfidence: 0.5
     };
+    let expired = false;
+    const startup = (async () => {
+      try {
+        return await handLandmarker.createFromOptions(fileset, options);
+      } catch (error) {
+        if (expired) throw error;
+        options.baseOptions.delegate = mobile ? 'GPU' : 'CPU';
+        return handLandmarker.createFromOptions(fileset, options);
+      }
+    })();
     try {
-      return await handLandmarker.createFromOptions(fileset, options);
-    } catch {
-      options.baseOptions.delegate = 'CPU';
-      return await handLandmarker.createFromOptions(fileset, options);
+      return await beforeDeadline(startup, 18000, 'HandInitTimeout');
+    } catch (error) {
+      if (error.name === 'HandInitTimeout') {
+        expired = true;
+        void startup.then(detector => detector.close()).catch(() => {});
+      }
+      throw error;
     } finally {
       if (fileset.wasmLoaderPath.startsWith('blob:')) URL.revokeObjectURL(fileset.wasmLoaderPath);
       if (fileset.wasmBinaryPath.startsWith('blob:')) URL.revokeObjectURL(fileset.wasmBinaryPath);
@@ -1111,13 +1157,16 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   }
 
   window.createChristmasGestures = function ({video, onStatus, onGesture}) {
-    const bundlePath = document.documentElement.dataset.handBundle;
+    const runtimePrefix = document.documentElement.dataset.handRuntime;
     let attempt = 0;
     let running = false;
+    let cameraReady = false;
+    let reloadRequired = false;
     let stream = null;
     let frameId = 0;
-    let bundleDownload = null;
+    let runtimeDownload = null;
     let detectorPromise = null;
+    let modelPhase = 'loading';
     let status = 'off';
 
     function setStatus(next, detail) {
@@ -1129,6 +1178,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     function release(next, detail) {
       attempt++;
       running = false;
+      cameraReady = false;
       cancelAnimationFrame(frameId);
       stream?.getTracks().forEach(track => track.stop());
       stream = null;
@@ -1137,45 +1187,48 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
       setStatus(next, detail);
     }
 
-    function downloadBundle(priority = 'high') {
-      bundleDownload ??= fetch(bundlePath, {cache: 'force-cache', priority}).then(response => {
-        if (!response.ok) throw new Error(`Gesture model download failed (${response.status}).`);
-        return response.arrayBuffer();
-      }).catch(error => {
-        bundleDownload = null;
+    function downloadRuntime(priority = 'high') {
+      runtimeDownload ??= downloadHostedRuntime(runtimePrefix, priority).catch(error => {
+        runtimeDownload = null;
         throw error;
       });
-      return bundleDownload;
+      return runtimeDownload;
     }
 
     function prepareDetector() {
-      detectorPromise ??= loadDetector(bundlePath ? downloadBundle() : null).then(detector => {
-        bundleDownload = null;
+      if (detectorPromise) return detectorPromise;
+      modelPhase = runtimePrefix ? 'downloading' : 'loading';
+      detectorPromise = loadDetector(runtimePrefix ? downloadRuntime() : null, () => {
+        modelPhase = 'loading';
+        if (cameraReady) setStatus(modelPhase);
+      }).then(detector => {
+        runtimeDownload = null;
         return detector;
       }, error => {
-        bundleDownload = null;
+        runtimeDownload = null;
         detectorPromise = null;
+        if (error.name === 'HandInitTimeout') reloadRequired = true;
         throw error;
       });
       return detectorPromise;
     }
 
-    function warmBundle() {
-      if (bundleDownload || detectorPromise || document.hidden || !navigator.onLine) return;
+    function warmRuntime() {
+      if (runtimeDownload || detectorPromise || document.hidden || !navigator.onLine) return;
       const connection = navigator.connection;
       const navigation = performance.getEntriesByType('navigation')[0];
       const slowConnection = connection?.effectiveType && connection.effectiveType !== '4g';
       const slowNavigation = !connection?.effectiveType && navigation?.transferSize > 0 &&
         navigation.responseEnd - navigation.fetchStart > 1700;
       if (connection?.saveData || slowConnection || slowNavigation || window.matchMedia('(prefers-reduced-data: reduce)').matches) return;
-      void downloadBundle('low').catch(() => {});
+      void downloadRuntime('auto').catch(() => {});
     }
 
-    if (bundlePath && window.DecompressionStream && navigator.mediaDevices?.getUserMedia) {
+    if (runtimePrefix && navigator.mediaDevices?.getUserMedia) {
       window.addEventListener('load', () => {
         window.setTimeout(() => {
-          if (window.requestIdleCallback) window.requestIdleCallback(warmBundle, {timeout: 800});
-          else warmBundle();
+          if (window.requestIdleCallback) window.requestIdleCallback(warmRuntime, {timeout: 800});
+          else warmRuntime();
         }, 1000);
       }, {once: true});
     }
@@ -1235,11 +1288,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
     async function start() {
       if (running) return;
+      if (reloadRequired) {
+        window.location.reload();
+        return;
+      }
       if (!navigator.mediaDevices?.getUserMedia) {
         setStatus('error', '请在 Safari 或 Chrome 中打开 HTTPS 链接');
         return;
       }
-      if ((bundlePath || document.getElementById('christmas-hand-vision')) && !window.DecompressionStream) {
+      if (document.getElementById('christmas-hand-vision') && !window.DecompressionStream) {
         setStatus('error', '请使用较新版本的 Safari 或 Chrome');
         return;
       }
@@ -1262,6 +1319,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
           return;
         }
         stream = media;
+        setStatus('starting');
         video.muted = true;
         video.playsInline = true;
         video.srcObject = stream;
@@ -1270,14 +1328,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
             if (token === attempt) release('error', '摄像头连接已断开');
           }, {once: true});
         }
-        await video.play();
+        await beforeDeadline(video.play(), 10000, 'CameraStartTimeout');
       } catch (error) {
         if (token === attempt) release('error', stream ? '摄像头画面未启动，请重试' : cameraError(error));
         return;
       }
 
       if (token !== attempt) return;
-      setStatus('loading');
+      cameraReady = true;
+      setStatus(modelPhase);
 
       try {
         const detector = await initialization;
@@ -1287,7 +1346,10 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
       } catch (error) {
         if (token === attempt) {
           console.warn('MediaPipe hand tracking could not initialize.', error);
-          release('error', '无法加载手势识别');
+          if (error.name === 'HandInitTimeout') release('reload', '启动超时，请重新打开页面后重试');
+          else if (error.name === 'HandDownloadTimeout') release('error', '下载手势模型超时，请检查网络后重试');
+          else if (error.name === 'HandDownloadError') release('error', '手势模型下载失败，请重试');
+          else release('error', '手势识别启动失败，请重试');
         }
       }
     }
@@ -1321,10 +1383,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   const cameraStates = {
     off: { title: '未开启', hint: '开启后，在前置摄像头前举起单手' },
     requesting: { title: '等待授权', hint: '请在浏览器中允许使用摄像头' },
-    loading: { title: '正在加载', hint: '正在初始化手势识别，首次可能需要片刻' },
+    starting: { title: '打开摄像头', hint: '已获授权，正在启动前置摄像头' },
+    downloading: { title: '下载模型', hint: '正在下载手势模型，可以先点下方手势卡片' },
+    loading: { title: '启动识别', hint: '模型已就绪，正在启动识别' },
     searching: { title: '等待手势', hint: '把单手举到前置镜头前，保持片刻' },
     tracking: { title: '已检测到手', hint: '试试握拳、张掌或 OK 手势' },
-    error: { title: '摄像头不可用', hint: '可点击下方手势卡片切换效果' }
+    error: { title: '启动失败', hint: '可点击下方手势卡片切换效果' },
+    reload: { title: '启动超时', hint: '请重新打开页面后重试' }
   };
 
   let particles;
@@ -1377,15 +1442,17 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   function showCameraStatus(state, detail) {
     cameraState = state;
     const status = cameraStates[state];
-    const active = ['requesting', 'loading', 'searching', 'tracking'].includes(state);
+    const starting = ['requesting', 'starting', 'downloading', 'loading'].includes(state);
+    const active = starting || state === 'searching' || state === 'tracking';
     cameraStatus.dataset.status = state;
     cameraStatus.querySelector('span').textContent = status.title;
-    cameraHint.dataset.error = String(state === 'error');
+    cameraHint.dataset.error = String(state === 'error' || state === 'reload');
     cameraHint.textContent = detail || status.hint;
     cameraButton.setAttribute('aria-pressed', String(active));
-    cameraButton.querySelector('span').textContent = state === 'requesting' || state === 'loading'
-      ? '取消开启'
-      : active ? '关闭摄像头' : '开启摄像头';
+    cameraButton.querySelector('span').textContent = starting ? '取消开启'
+      : active ? '关闭摄像头'
+      : state === 'reload' ? '重新打开页面'
+      : state === 'error' ? '重试摄像头' : '开启摄像头';
   }
 
   const camera = window.createChristmasGestures({
@@ -1426,7 +1493,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   for (const button of actionButtons) button.addEventListener('click', () => chooseScene(button.dataset.action));
   automatic.addEventListener('click', () => setPlaying(!playing));
   cameraButton.addEventListener('click', () => {
-    if (cameraState === 'off' || cameraState === 'error') camera.start();
+    if (cameraState === 'off' || cameraState === 'error' || cameraState === 'reload') camera.start();
     else camera.stop();
   });
   fullscreen.addEventListener('click', enterStage);
