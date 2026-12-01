@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-hand-runtime="./christmas-hand-v2-">
+<html lang="zh-CN" data-hand-runtime="./christmas-hand-v2-" data-hand-mirror="https://cdn.jsdelivr.net/gh/TheColdest55/Luciffa@3a29bf6beeff358c728e847a8ba5425d03082fcf/christmas-hand-v2-">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -1053,28 +1053,91 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     return Promise.race([pending, timeout]).finally(() => window.clearTimeout(timer));
   }
 
-  async function downloadHostedRuntime(prefix, priority) {
-    const asset = name => new URL(prefix + name, document.baseURI).href;
+  async function fetchHandFile(url, expectedBytes, priority, signal, onProgress) {
     const controller = new AbortController();
-    async function bytes(url) {
-      const response = await fetch(url, {signal: controller.signal, cache: 'force-cache', priority});
-      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), {name: 'HandDownloadError'});
-      return response.arrayBuffer();
+    const cancel = () => controller.abort();
+    let timer;
+    function resetIdle(ms = 20000) {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(cancel, ms);
     }
 
-    const pending = (async () => {
-      const {HandLandmarker, FilesetResolver} = await import(asset('vision_bundle.js'));
-      const wasm = await FilesetResolver.isSimdSupported() ? 'vision_wasm_internal' : 'vision_wasm_nosimd_internal';
-      const wasmLoaderPath = asset(`${wasm}.js`);
-      const wasmBinaryPath = asset(`${wasm}.wasm`);
-      const [model] = await Promise.all([bytes(asset('hand_landmarker.task')), bytes(wasmBinaryPath), bytes(wasmLoaderPath)]);
-      return {handLandmarker: HandLandmarker, fileset: {wasmLoaderPath, wasmBinaryPath}, modelOptions: {modelAssetBuffer: new Uint8Array(model)}};
-    })();
+    signal.addEventListener('abort', cancel, {once: true});
+    if (signal.aborted) cancel();
+    resetIdle();
+    try {
+      const response = await fetch(url, {signal: controller.signal, cache: 'force-cache', priority});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const reader = response.body?.getReader();
+      if (!reader) {
+        resetIdle(120000);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length !== expectedBytes) throw new Error('Unexpected hand asset length.');
+        onProgress(bytes.length);
+        return bytes;
+      }
+
+      resetIdle();
+      const bytes = new Uint8Array(expectedBytes);
+      let offset = 0;
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        if (!value.length) continue;
+        bytes.set(value, offset);
+        offset += value.length;
+        resetIdle();
+        onProgress(offset);
+      }
+      if (offset !== expectedBytes) throw new Error('Incomplete hand asset.');
+      return bytes;
+    } catch (error) {
+      if (controller.signal.aborted && !signal.aborted) {
+        throw Object.assign(new Error('Hand asset stopped arriving.'), {name: 'HandDownloadTimeout'});
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      controller.abort();
+    }
+  }
+
+  async function downloadHostedRuntime(prefix, mirror, priority, onProgress) {
+    const asset = name => new URL(prefix + name, document.baseURI).href;
+    const controller = new AbortController();
+    const {signal} = controller;
 
     try {
-      return await beforeDeadline(pending, 50000, 'HandDownloadTimeout');
+      const {HandLandmarker, FilesetResolver} = await beforeDeadline(import(asset('vision_bundle.js')), 20000, 'HandDownloadTimeout');
+      const simd = await FilesetResolver.isSimdSupported();
+      const wasmName = simd ? 'vision_wasm_internal' : 'vision_wasm_nosimd_internal';
+      const modelLength = 7819105;
+      const wasmLength = simd ? 9574032 : 9448638;
+      const received = [0, 0];
+      let backup = false;
+      async function download(name, length, index) {
+        const update = loaded => {
+          received[index] = loaded;
+          onProgress((received[0] + received[1]) / (modelLength + wasmLength), backup);
+        };
+        try {
+          return await fetchHandFile(asset(name), length, priority, signal, update);
+        } catch (error) {
+          if (!mirror || signal.aborted) throw error;
+          backup = true;
+          update(0);
+          return fetchHandFile(new URL(mirror + name).href, length, priority, signal, update);
+        }
+      }
+
+      const [model, wasm] = await Promise.all([
+        download('hand_landmarker.task', modelLength, 0),
+        download(`${wasmName}.wasm`, wasmLength, 1)
+      ]);
+      return {handLandmarker: HandLandmarker, wasmLoaderPath: asset(`${wasmName}.js`), wasm, model};
     } catch (error) {
-      if (error.name === 'HandDownloadTimeout' || error.name === 'HandDownloadError') throw error;
+      if (error.name === 'HandDownloadTimeout') throw error;
       throw Object.assign(new Error('Could not fetch hand-tracking files.', {cause: error}), {name: 'HandDownloadError'});
     } finally {
       controller.abort();
@@ -1085,7 +1148,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     let handLandmarker, fileset, modelOptions;
 
     if (runtime) {
-      ({handLandmarker, fileset, modelOptions} = await runtime);
+      const hosted = await runtime;
+      handLandmarker = hosted.handLandmarker;
+      fileset = {
+        wasmLoaderPath: hosted.wasmLoaderPath,
+        wasmBinaryPath: URL.createObjectURL(new Blob([hosted.wasm], {type: 'application/wasm'}))
+      };
+      modelOptions = {modelAssetBuffer: hosted.model};
     } else if (document.getElementById('christmas-hand-vision')) {
       const [vision, loader, wasm, model] = await Promise.all(
         ['vision', 'loader', 'wasm', 'model'].map(name => embeddedBytes(
@@ -1158,6 +1227,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
   window.createChristmasGestures = function ({video, onStatus, onGesture}) {
     const runtimePrefix = document.documentElement.dataset.handRuntime;
+    const runtimeMirror = document.documentElement.dataset.handMirror;
     let attempt = 0;
     let running = false;
     let cameraReady = false;
@@ -1167,11 +1237,14 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     let runtimeDownload = null;
     let detectorPromise = null;
     let modelPhase = 'loading';
+    let downloadDetail;
     let status = 'off';
+    let statusDetail;
 
     function setStatus(next, detail) {
-      if (next === status && !detail) return;
+      if (next === status && detail === statusDetail) return;
       status = next;
+      statusDetail = detail;
       onStatus?.(next, detail);
     }
 
@@ -1188,7 +1261,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     }
 
     function downloadRuntime(priority = 'high') {
-      runtimeDownload ??= downloadHostedRuntime(runtimePrefix, priority).catch(error => {
+      if (runtimeDownload) return runtimeDownload;
+      downloadDetail = undefined;
+      runtimeDownload = downloadHostedRuntime(runtimePrefix, runtimeMirror, priority, (fraction, backup) => {
+        const progress = Math.floor(fraction * 20) * 5;
+        downloadDetail = `正在${backup ? '从备用地址' : ''}下载手势模型 ${progress}%`;
+        if (cameraReady && modelPhase === 'downloading') setStatus('downloading', downloadDetail);
+      }).catch(error => {
         runtimeDownload = null;
         throw error;
       });
@@ -1336,7 +1415,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
       if (token !== attempt) return;
       cameraReady = true;
-      setStatus(modelPhase);
+      setStatus(modelPhase, modelPhase === 'downloading' ? downloadDetail : undefined);
 
       try {
         const detector = await initialization;
@@ -1347,7 +1426,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
         if (token === attempt) {
           console.warn('MediaPipe hand tracking could not initialize.', error);
           if (error.name === 'HandInitTimeout') release('reload', '启动超时，请重新打开页面后重试');
-          else if (error.name === 'HandDownloadTimeout') release('error', '下载手势模型超时，请检查网络后重试');
+          else if (error.name === 'HandDownloadTimeout') release('error', '下载长时间没有进展，请重试');
           else if (error.name === 'HandDownloadError') release('error', '手势模型下载失败，请重试');
           else release('error', '手势识别启动失败，请重试');
         }
